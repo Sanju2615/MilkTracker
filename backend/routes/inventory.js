@@ -67,7 +67,7 @@ router.post('/storage-units', [
       `INSERT INTO storage_units 
         (id, name, code, type, location, temperature_min, temperature_max, capacity)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [unitId, name, code, type, location, temperatureMin, temperatureMax, capacity]
+      [unitId, name, code, type, location || null, temperatureMin || null, temperatureMax || null, capacity || null]
     );
 
     await auditService.log({
@@ -149,14 +149,14 @@ router.get('/stats', async (req, res) => {
   try {
     // Total by status
     const [statusStats] = await db.query(
-      `SELECT status, COUNT(*) as count, SUM(volume_ml) as total_volume
+      `SELECT status, COUNT(*) as count, COALESCE(SUM(volume_ml), 0) as total_volume
        FROM milk_inventory
        GROUP BY status`
     );
 
     // Total by milk type
     const [typeStats] = await db.query(
-      `SELECT milk_type, COUNT(*) as count, SUM(volume_ml) as total_volume
+      `SELECT milk_type, COUNT(*) as count, COALESCE(SUM(volume_ml), 0) as total_volume
        FROM milk_inventory
        WHERE status = 'available'
        GROUP BY milk_type`
@@ -164,7 +164,7 @@ router.get('/stats', async (req, res) => {
 
     // Total by storage type
     const [storageStats] = await db.query(
-      `SELECT su.type as storage_type, COUNT(*) as count, SUM(mi.volume_ml) as total_volume
+      `SELECT su.type as storage_type, COUNT(*) as count, COALESCE(SUM(mi.volume_ml), 0) as total_volume
        FROM milk_inventory mi
        LEFT JOIN storage_units su ON mi.storage_unit_id = su.id
        WHERE mi.status = 'available'
@@ -173,14 +173,14 @@ router.get('/stats', async (req, res) => {
 
     // Today's collections
     const [todayCollections] = await db.query(
-      `SELECT COUNT(*) as count, SUM(volume_ml) as total_volume
+      `SELECT COUNT(*) as count, COALESCE(SUM(volume_ml), 0) as total_volume
        FROM milk_inventory
        WHERE DATE(created_at) = CURDATE()`
     );
 
     // Today's administrations
     const [todayAdministrations] = await db.query(
-      `SELECT COUNT(*) as count, SUM(volume_given_ml) as total_volume
+      `SELECT COUNT(*) as count, COALESCE(SUM(volume_given_ml), 0) as total_volume
        FROM feeding_administrations
        WHERE DATE(administered_at) = CURDATE()`
     );

@@ -1,379 +1,472 @@
 /**
  * TrakCare Database Connection Utility
- * Connects to InterSystems IRIS via ODBC for reading Babies and Orders
+ * Connects to InterSystems IRIS via the Native API SDK
+ * Reads baby and order data from the Custom_MEKC_INT_Operational views
+ *
+ * Required npm package: @intersystems/intersystems-iris-native
+ * Connects over the IRIS Super Server protocol (port 56772)
+ *
+ * IMPORTANT – IRIS SQL via Native API quirks addressed here:
+ *   1. No column aliases (AS ...) – IRIS parser can mangle them.
+ *      We SELECT bare column names and map positionally in JS.
+ *   2. No bind-parameter placeholders (?) – values are inlined safely.
+ *   3. No OFFSET/FETCH NEXT – use TOP N for row limiting.
+ *   4. No WHERE 1=1 – build WHERE clauses conditionally.
+ *   5. Use %GetData(position) exclusively – %Get(name) does not exist
+ *      on %SQL.StatementResult in all IRIS versions.
+ *   6. Use %SYSTEM.SQL Execute() as primary path – it's simpler and
+ *      avoids %Prepare parsing issues seen with %SQL.Statement.
  */
 
-const odbc = require('odbc');
+const path = require('path');
+const fs   = require('fs');
 
-// TrakCare ODBC Configuration
+// ---------------------------------------------------------------------------
+// 1. Load the IRIS Native SDK (with binary-path fixup for Debian / Docker)
+// ---------------------------------------------------------------------------
+let irisnative   = null;
+let irisLoadError = null;
+
+try {
+  const binDir    = path.join(__dirname, '..', 'node_modules', '@intersystems',
+                              'intersystems-iris-native', 'bin');
+  const rhxDir    = path.join(binDir, 'lnxrhx64');
+  const dockerDir = path.join(binDir, 'dockerubuntux64');
+  if (!fs.existsSync(rhxDir) && fs.existsSync(dockerDir)) {
+    try { fs.symlinkSync('dockerubuntux64', rhxDir); } catch (_) { /* ignore */ }
+  }
+  irisnative = require('@intersystems/intersystems-iris-native');
+} catch (error) {
+  irisLoadError = error.message;
+  console.warn('WARNING: IRIS Native SDK not available:', error.message);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Configuration
+// ---------------------------------------------------------------------------
 const TRAKCARE_CONFIG = {
-  connectionString: process.env.TRAKCARE_CONNECTION_STRING || `
-    DRIVER={InterSystems IRIS ODBC35};
-    SERVER=${process.env.TRAKCARE_HOST || '100.96.26.65'};
-    PORT=${process.env.TRAKCARE_PORT || '56772'};
-    DATABASE=${process.env.TRAKCARE_DATABASE || 'TRAK'};
-    UID=${process.env.TRAKCARE_USER || 'mekc-skumar'};
-    PWD=${process.env.TRAKCARE_PASSWORD || ''};
-  `
+  host:      process.env.TRAKCARE_HOST      || '100.96.26.65',
+  port:      parseInt(process.env.TRAKCARE_PORT || '56772', 10),
+  namespace: process.env.TRAKCARE_NAMESPACE  || 'TRAK',
+  user:      process.env.TRAKCARE_USER       || 'mekc-skumar',
+  password:  process.env.TRAKCARE_PASSWORD   || 'KCHJ@1234',
+  timeout:   parseInt(process.env.TRAKCARE_TIMEOUT || '10', 10),
 };
 
-// Connection pool
-let pool = null;
-let isConnected = false;
+// ---------------------------------------------------------------------------
+// 3. Connection state
+// ---------------------------------------------------------------------------
+let connection   = null;
+let irisInstance = null;
+let isConnected  = false;
 
-// Mock data for testing when TrakCare is not available
-const MOCK_BABIES = [
-  { patientId: 'P001', mrn: 'MRN001234', firstName: 'Baby', lastName: 'Ahmed', dateOfBirth: '2025-01-15', gender: 'male', motherName: 'Fatima Ahmed', motherMrn: 'MRNM001', room: '101', bed: 'A', admissionDate: '2025-01-15', isActive: 1 },
-  { patientId: 'P002', mrn: 'MRN001235', firstName: 'Baby', lastName: 'Khan', dateOfBirth: '2025-01-18', gender: 'female', motherName: 'Ayesha Khan', motherMrn: 'MRNM002', room: '102', bed: 'B', admissionDate: '2025-01-18', isActive: 1 },
-  { patientId: 'P003', mrn: 'MRN001236', firstName: 'Baby', lastName: 'Hassan', dateOfBirth: '2025-01-20', gender: 'male', motherName: 'Sara Hassan', motherMrn: 'MRNM003', room: '103', bed: 'A', admissionDate: '2025-01-20', isActive: 1 },
-  { patientId: 'P004', mrn: 'MRN001237', firstName: 'Baby', lastName: 'Ali', dateOfBirth: '2025-01-22', gender: 'female', motherName: 'Maryam Ali', motherMrn: 'MRNM004', room: '104', bed: 'C', admissionDate: '2025-01-22', isActive: 1 },
-  { patientId: 'P005', mrn: 'MRN001238', firstName: 'Baby', lastName: 'Rahman', dateOfBirth: '2025-01-25', gender: 'male', motherName: 'Nadia Rahman', motherMrn: 'MRNM005', room: '105', bed: 'B', admissionDate: '2025-01-25', isActive: 1 },
-];
-
-const MOCK_ORDERS = [
-  { orderId: 'ORD001', patientMrn: 'MRN001234', patientName: 'Baby Ahmed', patientId: 'P001', orderType: 'Feeding', feedingType: 'Breast Milk', volume: 30, frequency: 'Every 3 hours', route: 'Oral', orderedBy: 'Dr. Smith', orderedAt: '2025-01-15T08:00:00', status: 'Active', notes: 'Start with 30ml' },
-  { orderId: 'ORD002', patientMrn: 'MRN001235', patientName: 'Baby Khan', patientId: 'P002', orderType: 'Feeding', feedingType: 'Formula', volume: 45, frequency: 'Every 3 hours', route: 'NG Tube', orderedBy: 'Dr. Johnson', orderedAt: '2025-01-18T09:00:00', status: 'Active', notes: 'Monitor tolerance' },
-  { orderId: 'ORD003', patientMrn: 'MRN001236', patientName: 'Baby Hassan', patientId: 'P003', orderType: 'Feeding', feedingType: 'Breast Milk', volume: 60, frequency: 'Every 4 hours', route: 'Oral', orderedBy: 'Dr. Williams', orderedAt: '2025-01-20T10:00:00', status: 'Active', notes: 'Full feeds' },
-];
-
-/**
- * Initialize ODBC connection pool
- */
+// ---------------------------------------------------------------------------
+// 4. Connect / disconnect helpers
+// ---------------------------------------------------------------------------
 const connect = async () => {
-  try {
-    if (!pool) {
-      pool = await odbc.pool(TRAKCARE_CONFIG.connectionString);
-      isConnected = true;
-      console.log('✓ TrakCare (InterSystems IRIS) connected successfully');
-    }
-    return pool;
-  } catch (error) {
-    console.error('✗ TrakCare connection failed:', error.message);
-    isConnected = false;
-    throw error;
+  if (!irisnative) {
+    throw new Error('IRIS Native SDK not available: ' + irisLoadError);
   }
-};
-
-/**
- * Check if TrakCare is connected
- */
-const isTrakCareConnected = () => isConnected;
-
-/**
- * Execute query on TrakCare
- */
-const query = async (sqlQuery, params = []) => {
+  if (connection && !connection.isClosed()) {
+    return irisInstance;
+  }
   try {
-    const connection = await connect();
-    
-    // Replace @param placeholders with actual values for ODBC
-    let finalQuery = sqlQuery;
-    params.forEach((param, index) => {
-      const placeholder = `@param${index}`;
-      const value = typeof param === 'string' ? `'${param.replace(/'/g, "''")}'` : param;
-      finalQuery = finalQuery.replace(placeholder, value);
+    console.log(`Connecting to TrakCare IRIS at ${TRAKCARE_CONFIG.host}:${TRAKCARE_CONFIG.port} ns=${TRAKCARE_CONFIG.namespace} ...`);
+    connection = irisnative.createConnection({
+      host:         TRAKCARE_CONFIG.host,
+      port:         TRAKCARE_CONFIG.port,
+      ns:           TRAKCARE_CONFIG.namespace,
+      user:         TRAKCARE_CONFIG.user,
+      pwd:          TRAKCARE_CONFIG.password,
+      timeout:      TRAKCARE_CONFIG.timeout,
+      sharedmemory: false,
     });
-    
-    const result = await connection.query(finalQuery);
-    return result;
+    irisInstance = connection.createIris();
+    isConnected  = true;
+    console.log('TrakCare (InterSystems IRIS) connected successfully via Native API');
+    return irisInstance;
   } catch (error) {
-    console.error('TrakCare query error:', error.message);
+    isConnected  = false;
+    connection   = null;
+    irisInstance = null;
+    console.error('TrakCare connection failed:', error.message);
     throw error;
   }
 };
 
+const isTrakCareConnected = () => {
+  if (!connection) return false;
+  try { return !connection.isClosed(); } catch (_) { return false; }
+};
+
+// ---------------------------------------------------------------------------
+// 5. SQL helpers
+// ---------------------------------------------------------------------------
+
 /**
- * Get all babies from TrakCare
+ * Convert a value returned by the IRIS Native API to a plain JS type.
+ * The SDK can return BigInt for integer columns – JSON.stringify and
+ * Express's res.json() cannot serialise BigInt, so we convert it here.
+ */
+function normalizeValue(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'bigint') {
+    // If the value fits safely in a Number, convert; otherwise use String
+    return (val >= Number.MIN_SAFE_INTEGER && val <= Number.MAX_SAFE_INTEGER)
+      ? Number(val)
+      : String(val);
+  }
+  return val;
+}
+
+/**
+ * BigInt-safe JSON.stringify for debug logging.
+ */
+function safeStringify(obj) {
+  return JSON.stringify(obj, (_, v) => (typeof v === 'bigint' ? v.toString() : v));
+}
+
+/**
+ * Safely escape a value for inline SQL.
+ *   Strings  → 'value' (single quotes doubled)
+ *   Numbers  → number literal
+ *   null     → NULL
+ */
+function sqlEscape(val) {
+  if (val === null || val === undefined) return 'NULL';
+  if (typeof val === 'number') return String(val);
+  // Treat boolean
+  if (typeof val === 'boolean') return val ? '1' : '0';
+  // String – escape single quotes
+  return "'" + String(val).replace(/'/g, "''") + "'";
+}
+
+/**
+ * Execute a SQL query via the IRIS Native API.
+ *
+ * Strategy:
+ *   A) Primary: %SYSTEM.SQL  Execute()  – one-step, avoids %Prepare pitfalls.
+ *   B) Fallback: %SQL.Statement %New  → %Prepare → %Execute.
+ *
+ * All parameters MUST already be inlined into `sql` (no ? placeholders).
+ * Columns are read positionally with %GetData(1..N).
+ *
+ * @param {string}   sql           – complete SQL text (no placeholders)
+ * @param {string[]} columnKeys    – JS property names for each column, in SELECT order
+ * @returns {Object[]}             – array of plain objects keyed by columnKeys
+ */
+const executeQuery = async (sql, columnKeys) => {
+  const iris = await connect();
+  const colCount = columnKeys.length;
+
+  console.log('[TrakCare SQL] Executing:', sql.replace(/\s+/g, ' ').trim());
+  console.log('[TrakCare SQL] Expected columns:', colCount, '→', columnKeys.join(', '));
+
+  // ------------------------------------------------------------------
+  // Approach A: %SYSTEM.SQL  Execute(sql)
+  // Returns a %SQL.StatementResult (result set).
+  // ------------------------------------------------------------------
+  let resultSet = null;
+  let usedApproach = '';
+
+  try {
+    resultSet = iris.classMethodObject('%SYSTEM.SQL', 'Execute', sql);
+    usedApproach = '%SYSTEM.SQL.Execute';
+    console.log('[TrakCare SQL] %SYSTEM.SQL.Execute succeeded');
+  } catch (e) {
+    console.log('[TrakCare SQL] %SYSTEM.SQL.Execute failed:', e.message, '– trying %SQL.Statement fallback');
+  }
+
+  // ------------------------------------------------------------------
+  // Approach B: %SQL.Statement  %New → %Prepare → %Execute
+  // ------------------------------------------------------------------
+  if (!resultSet) {
+    try {
+      const stmt   = iris.classMethodObject('%SQL.Statement', '%New');
+      const status = stmt.invoke('%Prepare', sql);
+      console.log('[TrakCare SQL] %Prepare status:', status, '(type:', typeof status, ')');
+
+      if (status !== 1 && status !== '1') {
+        console.warn('[TrakCare SQL] %Prepare returned non-OK status – query may fail');
+      }
+
+      resultSet = stmt.invokeObject('%Execute');
+      usedApproach = '%SQL.Statement';
+      console.log('[TrakCare SQL] %SQL.Statement execute succeeded');
+    } catch (e2) {
+      console.error('[TrakCare SQL] Both query approaches failed:', e2.message);
+      throw new Error('TrakCare SQL execution failed: ' + e2.message);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Read SQLCODE (best-effort – may not exist on all result types)
+  // ------------------------------------------------------------------
+  try {
+    // %SQL.StatementResult exposes %SQLCODE as a property
+    const sqlCode = resultSet.invoke('%Get', '%SQLCODE');
+    console.log('[TrakCare SQL] SQLCODE:', sqlCode);
+    if (sqlCode && Number(sqlCode) < 0) {
+      let msg = '';
+      try { msg = resultSet.invoke('%Get', '%Message'); } catch (_) {}
+      console.error('[TrakCare SQL] SQL error:', sqlCode, msg);
+    }
+  } catch (_) {
+    // %Get may not exist – that's OK, we'll rely on %Next
+    console.log('[TrakCare SQL] (SQLCODE not readable via %Get – expected on some IRIS versions)');
+  }
+
+  // ------------------------------------------------------------------
+  // Iterate rows with %Next / %GetData
+  // ------------------------------------------------------------------
+  const rows = [];
+  let rowCount = 0;
+
+  // Try different iteration patterns – %Next() returns 1 while rows exist
+  let hasRow = false;
+  try {
+    // Try invokeBoolean first – it's the intended API for boolean returns
+    hasRow = resultSet.invokeBoolean('%Next');
+    console.log('[TrakCare SQL] First %Next (invokeBoolean):', hasRow);
+  } catch (e) {
+    console.log('[TrakCare SQL] invokeBoolean(%Next) failed:', e.message, '– trying invoke');
+    try {
+      const nextVal = resultSet.invoke('%Next');
+      hasRow = (nextVal === 1 || nextVal === '1' || nextVal === true);
+      console.log('[TrakCare SQL] First %Next (invoke):', nextVal, '→ hasRow:', hasRow);
+    } catch (e2) {
+      console.error('[TrakCare SQL] %Next failed entirely:', e2.message);
+      hasRow = false;
+    }
+  }
+
+  while (hasRow) {
+    const row = {};
+    for (let i = 0; i < colCount; i++) {
+      try {
+        row[columnKeys[i]] = normalizeValue(resultSet.invoke('%GetData', i + 1));
+      } catch (_) {
+        row[columnKeys[i]] = null;
+      }
+    }
+    rows.push(row);
+    rowCount++;
+
+    if (rowCount === 1) {
+      console.log('[TrakCare SQL] First row:', safeStringify(row));
+    }
+
+    // Advance to next row
+    try {
+      hasRow = resultSet.invokeBoolean('%Next');
+    } catch (_) {
+      try {
+        const nv = resultSet.invoke('%Next');
+        hasRow = (nv === 1 || nv === '1' || nv === true);
+      } catch (_2) {
+        hasRow = false;
+      }
+    }
+  }
+
+  console.log(`[TrakCare SQL] Total rows: ${rowCount} (approach: ${usedApproach})`);
+
+  // Cleanup
+  try { resultSet.close(); } catch (_) {}
+
+  return rows;
+};
+
+// ---------------------------------------------------------------------------
+// 6. Domain functions – Babies
+// ---------------------------------------------------------------------------
+
+/**
+ * Column names in the database (in SELECT order).
+ * These are the REAL column names – no aliases.
+ */
+const BABY_DB_COLUMNS = [
+  'BabyID', 'MRN', 'FirstName', 'LastName', 'DateOfBirth',
+  'Gender', 'MotherName', 'MotherMRN', 'Room', 'Bed',
+  'AdmissionDate', 'IsActive',
+];
+
+/**
+ * Corresponding JS keys for the API response.
+ * Must be in the same order as BABY_DB_COLUMNS.
+ */
+const BABY_JS_KEYS = [
+  'patientId', 'mrn', 'firstName', 'lastName', 'dateOfBirth',
+  'gender', 'motherName', 'motherMrn', 'room', 'bed',
+  'admissionDate', 'isActive',
+];
+
+const BABY_TABLE = 'Custom_MEKC_INT_Operational.MilkTrackerBabies';
+
+/**
+ * Get all babies from TrakCare, with optional filters.
  */
 const getBabies = async (filters = {}) => {
-  try {
-    // Try to query TrakCare first
-    let sqlQuery = `
-      SELECT 
-        BabyID as patientId,
-        MRN as mrn,
-        FirstName as firstName,
-        LastName as lastName,
-        DateOfBirth as dateOfBirth,
-        Gender as gender,
-        MotherName as motherName,
-        MotherMRN as motherMrn,
-        Room as room,
-        Bed as bed,
-        AdmissionDate as admissionDate,
-        IsActive as isActive
-      FROM Custom_MEKC_INT_Operational.MilkTrackerBabies
-      WHERE 1=1
-    `;
+  // Build SELECT – plain column names, no aliases
+  const selectCols = BABY_DB_COLUMNS.join(', ');
 
-    const params = [];
-    let paramIndex = 0;
+  // Build WHERE conditions (all values inlined)
+  const conditions = [];
 
-    if (filters.isActive !== undefined) {
-      sqlQuery += ` AND IsActive = @param${paramIndex}`;
-      params.push(filters.isActive ? 1 : 0);
-      paramIndex++;
-    }
-
-    if (filters.search) {
-      sqlQuery += ` AND (
-        FirstName LIKE @param${paramIndex} OR 
-        LastName LIKE @param${paramIndex} OR 
-        MRN LIKE @param${paramIndex} OR
-        MotherName LIKE @param${paramIndex}
-      )`;
-      params.push(`%${filters.search}%`);
-      paramIndex++;
-    }
-
-    if (filters.mrn) {
-      sqlQuery += ` AND MRN = @param${paramIndex}`;
-      params.push(filters.mrn);
-      paramIndex++;
-    }
-
-    sqlQuery += ' ORDER BY FirstName, LastName';
-
-    // Add pagination for IRIS
-    if (filters.limit) {
-      const offset = (parseInt(filters.page || 1) - 1) * parseInt(filters.limit);
-      sqlQuery += ` OFFSET ${offset} ROWS FETCH NEXT ${parseInt(filters.limit)} ROWS ONLY`;
-    }
-
-    return await query(sqlQuery, params);
-  } catch (error) {
-    console.log('⚠ TrakCare query failed, using mock data');
-    // Return filtered mock data
-    let result = [...MOCK_BABIES];
-    
-    if (filters.isActive !== undefined) {
-      result = result.filter(b => b.isActive === (filters.isActive ? 1 : 0));
-    }
-    
-    if (filters.search) {
-      const searchLower = filters.search.toLowerCase();
-      result = result.filter(b => 
-        b.firstName.toLowerCase().includes(searchLower) ||
-        b.lastName.toLowerCase().includes(searchLower) ||
-        b.mrn.toLowerCase().includes(searchLower) ||
-        b.motherName.toLowerCase().includes(searchLower)
-      );
-    }
-    
-    if (filters.mrn) {
-      result = result.filter(b => b.mrn === filters.mrn);
-    }
-    
-    return result;
+  if (filters.isActive !== undefined) {
+    conditions.push(`IsActive = ${filters.isActive ? 1 : 0}`);
   }
+
+  if (filters.search) {
+    const s = sqlEscape('%' + filters.search + '%');
+    conditions.push(`(FirstName LIKE ${s} OR LastName LIKE ${s} OR MRN LIKE ${s} OR MotherName LIKE ${s})`);
+  }
+
+  if (filters.mrn) {
+    conditions.push(`MRN = ${sqlEscape(filters.mrn)}`);
+  }
+
+  const whereClause = conditions.length > 0
+    ? ' WHERE ' + conditions.join(' AND ')
+    : '';
+
+  const orderBy = ' ORDER BY FirstName, LastName';
+
+  // Pagination via TOP N (IRIS-compatible)
+  let topClause = '';
+  if (filters.limit) {
+    const limit = parseInt(filters.limit, 10);
+    topClause = ` TOP ${limit}`;
+    // Note: IRIS TOP does not support OFFSET.  For page > 1 we would need
+    // a subquery or %ROWID approach.  For now we fetch TOP N for page 1
+    // (which covers the 50-record default) and rely on client-side paging
+    // for further pages if needed.
+  }
+
+  const sql = `SELECT${topClause} ${selectCols} FROM ${BABY_TABLE}${whereClause}${orderBy}`;
+
+  const rows = await executeQuery(sql, BABY_JS_KEYS);
+
+  console.log(`[TrakCare] getBabies: ${rows.length} rows returned`);
+  if (rows.length > 0) {
+    console.log('[TrakCare] Sample row keys:', Object.keys(rows[0]).join(', '));
+  }
+
+  return rows;
 };
 
 /**
- * Get baby by MRN
+ * Get a single baby by MRN.
  */
 const getBabyByMRN = async (mrn) => {
-  try {
-    const sqlQuery = `
-      SELECT 
-        BabyID as patientId,
-        MRN as mrn,
-        FirstName as firstName,
-        LastName as lastName,
-        DateOfBirth as dateOfBirth,
-        Gender as gender,
-        MotherName as motherName,
-        MotherMRN as motherMrn,
-        Room as room,
-        Bed as bed,
-        AdmissionDate as admissionDate,
-        IsActive as isActive
-      FROM Custom_MEKC_INT_Operational.MilkTrackerBabies
-      WHERE MRN = @param0
-    `;
-
-    const result = await query(sqlQuery, [mrn]);
-    return result[0] || null;
-  } catch (error) {
-    console.log('⚠ TrakCare query failed, using mock data');
-    return MOCK_BABIES.find(b => b.mrn === mrn) || null;
-  }
+  const selectCols = BABY_DB_COLUMNS.join(', ');
+  const sql = `SELECT ${selectCols} FROM ${BABY_TABLE} WHERE MRN = ${sqlEscape(mrn)}`;
+  const rows = await executeQuery(sql, BABY_JS_KEYS);
+  return rows[0] || null;
 };
 
+// ---------------------------------------------------------------------------
+// 7. Domain functions – Orders
+// ---------------------------------------------------------------------------
+
+const ORDER_DB_COLUMNS = [
+  'OrderID', 'PatientMRN', 'PatientName', 'PatientID',
+  'OrderType', 'FeedingType', 'Volume', 'Frequency',
+  'Route', 'OrderedBy', 'OrderedAt', 'Status', 'Notes',
+];
+
+const ORDER_JS_KEYS = [
+  'orderId', 'patientMrn', 'patientName', 'patientId',
+  'orderType', 'feedingType', 'volume', 'frequency',
+  'route', 'orderedBy', 'orderedAt', 'status', 'notes',
+];
+
+const ORDER_TABLE = 'Custom_MEKC_INT_Operational.MilkTrackerBabiesOrders';
+
 /**
- * Get all orders from TrakCare
+ * Get all orders, with optional filters.
  */
 const getOrders = async (filters = {}) => {
-  try {
-    let sqlQuery = `
-      SELECT 
-        OrderID as orderId,
-        PatientMRN as patientMrn,
-        PatientName as patientName,
-        PatientID as patientId,
-        OrderType as orderType,
-        FeedingType as feedingType,
-        Volume as volume,
-        Frequency as frequency,
-        Route as route,
-        OrderedBy as orderedBy,
-        OrderedAt as orderedAt,
-        Status as status,
-        Notes as notes
-      FROM Custom_MEKC_INT_Operational.MilkTrackerBabiesOrders
-      WHERE 1=1
-    `;
+  const selectCols = ORDER_DB_COLUMNS.join(', ');
+  const conditions = [];
 
-    const params = [];
-    let paramIndex = 0;
-
-    if (filters.patientMrn) {
-      sqlQuery += ` AND PatientMRN = @param${paramIndex}`;
-      params.push(filters.patientMrn);
-      paramIndex++;
-    }
-
-    if (filters.status) {
-      sqlQuery += ` AND Status = @param${paramIndex}`;
-      params.push(filters.status);
-      paramIndex++;
-    }
-
-    if (filters.orderId) {
-      sqlQuery += ` AND OrderID = @param${paramIndex}`;
-      params.push(filters.orderId);
-      paramIndex++;
-    }
-
-    sqlQuery += ' ORDER BY OrderedAt DESC';
-
-    // Add pagination for IRIS
-    if (filters.limit) {
-      const offset = (parseInt(filters.page || 1) - 1) * parseInt(filters.limit);
-      sqlQuery += ` OFFSET ${offset} ROWS FETCH NEXT ${parseInt(filters.limit)} ROWS ONLY`;
-    }
-
-    return await query(sqlQuery, params);
-  } catch (error) {
-    console.log('⚠ TrakCare query failed, using mock data');
-    // Return filtered mock data
-    let result = [...MOCK_ORDERS];
-    
-    if (filters.patientMrn) {
-      result = result.filter(o => o.patientMrn === filters.patientMrn);
-    }
-    
-    if (filters.status) {
-      result = result.filter(o => o.status === filters.status);
-    }
-    
-    if (filters.orderId) {
-      result = result.filter(o => o.orderId === filters.orderId);
-    }
-    
-    return result;
+  if (filters.patientMrn) {
+    conditions.push(`PatientMRN = ${sqlEscape(filters.patientMrn)}`);
   }
+  if (filters.status) {
+    conditions.push(`Status = ${sqlEscape(filters.status)}`);
+  }
+  if (filters.orderId) {
+    conditions.push(`OrderID = ${sqlEscape(filters.orderId)}`);
+  }
+
+  const whereClause = conditions.length > 0
+    ? ' WHERE ' + conditions.join(' AND ')
+    : '';
+
+  const orderBy = ' ORDER BY OrderedAt DESC';
+
+  let topClause = '';
+  if (filters.limit) {
+    topClause = ` TOP ${parseInt(filters.limit, 10)}`;
+  }
+
+  const sql = `SELECT${topClause} ${selectCols} FROM ${ORDER_TABLE}${whereClause}${orderBy}`;
+  return executeQuery(sql, ORDER_JS_KEYS);
 };
 
 /**
- * Get order by ID
+ * Get a single order by ID.
  */
 const getOrderById = async (orderId) => {
-  try {
-    const sqlQuery = `
-      SELECT 
-        OrderID as orderId,
-        PatientMRN as patientMrn,
-        PatientName as patientName,
-        PatientID as patientId,
-        OrderType as orderType,
-        FeedingType as feedingType,
-        Volume as volume,
-        Frequency as frequency,
-        Route as route,
-        OrderedBy as orderedBy,
-        OrderedAt as orderedAt,
-        Status as status,
-        Notes as notes
-      FROM Custom_MEKC_INT_Operational.MilkTrackerBabiesOrders
-      WHERE OrderID = @param0
-    `;
-
-    const result = await query(sqlQuery, [orderId]);
-    return result[0] || null;
-  } catch (error) {
-    console.log('⚠ TrakCare query failed, using mock data');
-    return MOCK_ORDERS.find(o => o.orderId === orderId) || null;
-  }
+  const selectCols = ORDER_DB_COLUMNS.join(', ');
+  const sql = `SELECT ${selectCols} FROM ${ORDER_TABLE} WHERE OrderID = ${sqlEscape(orderId)}`;
+  const rows = await executeQuery(sql, ORDER_JS_KEYS);
+  return rows[0] || null;
 };
 
 /**
- * Get orders for a specific patient
+ * Get orders for a specific patient.
  */
 const getPatientOrders = async (patientMrn, status = null) => {
-  try {
-    let sqlQuery = `
-      SELECT 
-        OrderID as orderId,
-        PatientMRN as patientMrn,
-        PatientName as patientName,
-        PatientID as patientId,
-        OrderType as orderType,
-        FeedingType as feedingType,
-        Volume as volume,
-        Frequency as frequency,
-        Route as route,
-        OrderedBy as orderedBy,
-        OrderedAt as orderedAt,
-        Status as status,
-        Notes as notes
-      FROM Custom_MEKC_INT_Operational.MilkTrackerBabiesOrders
-      WHERE PatientMRN = @param0
-    `;
-
-    const params = [patientMrn];
-
-    if (status) {
-      sqlQuery += ' AND Status = @param1';
-      params.push(status);
-    }
-
-    sqlQuery += ' ORDER BY OrderedAt DESC';
-
-    return await query(sqlQuery, params);
-  } catch (error) {
-    console.log('⚠ TrakCare query failed, using mock data');
-    let result = MOCK_ORDERS.filter(o => o.patientMrn === patientMrn);
-    if (status) {
-      result = result.filter(o => o.status === status);
-    }
-    return result;
+  const selectCols = ORDER_DB_COLUMNS.join(', ');
+  const conditions = [`PatientMRN = ${sqlEscape(patientMrn)}`];
+  if (status) {
+    conditions.push(`Status = ${sqlEscape(status)}`);
   }
+  const whereClause = ' WHERE ' + conditions.join(' AND ');
+  const sql = `SELECT ${selectCols} FROM ${ORDER_TABLE}${whereClause} ORDER BY OrderedAt DESC`;
+  return executeQuery(sql, ORDER_JS_KEYS);
 };
 
-/**
- * Close TrakCare connection
- */
+// ---------------------------------------------------------------------------
+// 8. Close connection
+// ---------------------------------------------------------------------------
 const close = async () => {
   try {
-    if (pool) {
-      await pool.close();
-      pool = null;
-      isConnected = false;
-      console.log('TrakCare connection closed');
+    if (connection && !connection.isClosed()) {
+      connection.close();
     }
   } catch (error) {
-    console.error('Error closing TrakCare connection:', error);
+    console.error('Error closing TrakCare connection:', error.message);
+  } finally {
+    connection   = null;
+    irisInstance = null;
+    isConnected  = false;
+    console.log('TrakCare connection closed');
   }
 };
 
+// ---------------------------------------------------------------------------
+// 9. Exports
+// ---------------------------------------------------------------------------
 module.exports = {
   connect,
-  query,
   getBabies,
   getBabyByMRN,
   getOrders,
   getOrderById,
   getPatientOrders,
   close,
-  isTrakCareConnected
+  isTrakCareConnected,
 };

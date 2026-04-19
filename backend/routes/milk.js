@@ -12,6 +12,76 @@ const auditService = require('../services/auditService');
 const router = express.Router();
 
 /**
+ * Helper: Check if a query param is actually defined
+ * (not undefined, not the string "undefined", not empty)
+ */
+const isDefined = (val) => val !== undefined && val !== null && val !== '' && val !== 'undefined' && val !== 'null';
+
+/**
+ * GET /api/v1/milk/stats
+ * Get milk inventory statistics
+ * NOTE: Must be defined BEFORE /:id to avoid route conflict
+ */
+router.get('/stats', async (req, res) => {
+  try {
+    // Total by status
+    const [statusStats] = await db.query(
+      `SELECT status, COUNT(*) as count, SUM(volume_ml) as total_volume
+       FROM milk_inventory
+       GROUP BY status`
+    );
+
+    // Total by milk type
+    const [typeStats] = await db.query(
+      `SELECT milk_type, COUNT(*) as count, SUM(volume_ml) as total_volume
+       FROM milk_inventory
+       WHERE status = 'available'
+       GROUP BY milk_type`
+    );
+
+    // Total by storage type
+    const [storageStats] = await db.query(
+      `SELECT su.type as storage_type, COUNT(*) as count, SUM(mi.volume_ml) as total_volume
+       FROM milk_inventory mi
+       LEFT JOIN storage_units su ON mi.storage_unit_id = su.id
+       WHERE mi.status = 'available'
+       GROUP BY su.type`
+    );
+
+    // Today's collections
+    const [todayCollections] = await db.query(
+      `SELECT COUNT(*) as count, COALESCE(SUM(volume_ml), 0) as total_volume
+       FROM milk_inventory
+       WHERE DATE(created_at) = CURDATE()`
+    );
+
+    // Today's administrations
+    const [todayAdministrations] = await db.query(
+      `SELECT COUNT(*) as count, COALESCE(SUM(volume_given_ml), 0) as total_volume
+       FROM feeding_administrations
+       WHERE DATE(administered_at) = CURDATE()`
+    );
+
+    res.json({
+      success: true,
+      data: {
+        byStatus: statusStats,
+        byType: typeStats,
+        byStorage: storageStats,
+        todayCollections: todayCollections[0],
+        todayAdministrations: todayAdministrations[0]
+      }
+    });
+  } catch (error) {
+    console.error('Get milk stats error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to retrieve milk statistics'
+    });
+  }
+});
+
+/**
  * POST /api/v1/milk/collect
  * Collect milk and create inventory entry
  */
@@ -63,7 +133,7 @@ router.post('/collect', [
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?)`,
       [milkId, barcode, patientMrn, patientName, volume, milkType,
        expressedAt, expiresAt, storageUnitId || null, serialNumber,
-       collectionMethod, notes, req.user.id]
+       collectionMethod || null, notes || null, req.user.id]
     );
 
     await auditService.log({
@@ -130,22 +200,23 @@ router.get('/', async (req, res) => {
 
     const params = [];
 
-    if (patientMrn) {
+    // Only add filter conditions if values are actually defined (not "undefined" string)
+    if (isDefined(patientMrn)) {
       sql += ' AND mi.patient_mrn = ?';
       params.push(patientMrn);
     }
 
-    if (status) {
+    if (isDefined(status)) {
       sql += ' AND mi.status = ?';
       params.push(status);
     }
 
-    if (milkType) {
+    if (isDefined(milkType)) {
       sql += ' AND mi.milk_type = ?';
       params.push(milkType);
     }
 
-    if (storageLocation) {
+    if (isDefined(storageLocation)) {
       sql += ' AND su.type = ?';
       params.push(storageLocation);
     }
@@ -155,7 +226,7 @@ router.get('/', async (req, res) => {
     }
 
     // Count total
-    const countSql = sql.replace(/SELECT.*?FROM/s, 'SELECT COUNT(*) as total FROM');
+    const countSql = sql.replace(/SELECT[\s\S]*?FROM/m, 'SELECT COUNT(*) as total FROM');
     const [countResult] = await db.query(countSql, params);
     const total = countResult[0]?.total || 0;
 
@@ -179,6 +250,44 @@ router.get('/', async (req, res) => {
     res.status(500).json({
       success: false,
       error: 'Failed to retrieve milk inventory'
+    });
+  }
+});
+
+/**
+ * GET /api/v1/milk/barcode/:barcode
+ * Get milk by barcode
+ */
+router.get('/barcode/:barcode', async (req, res) => {
+  try {
+    const { barcode } = req.params;
+
+    const [milk] = await db.query(
+      `SELECT 
+        mi.*,
+        su.name as storage_unit_name
+      FROM milk_inventory mi
+      LEFT JOIN storage_units su ON mi.storage_unit_id = su.id
+      WHERE mi.barcode = ?`,
+      [barcode]
+    );
+
+    if (milk.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: 'Milk not found'
+      });
+    }
+
+    res.json({
+      success: true,
+      data: milk[0]
+    });
+  } catch (error) {
+    console.error('Get milk by barcode error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to retrieve milk'
     });
   }
 });
@@ -216,44 +325,6 @@ router.get('/:id', async (req, res) => {
     });
   } catch (error) {
     console.error('Get milk error:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to retrieve milk'
-    });
-  }
-});
-
-/**
- * GET /api/v1/milk/barcode/:barcode
- * Get milk by barcode
- */
-router.get('/barcode/:barcode', async (req, res) => {
-  try {
-    const { barcode } = req.params;
-
-    const [milk] = await db.query(
-      `SELECT 
-        mi.*,
-        su.name as storage_unit_name
-      FROM milk_inventory mi
-      LEFT JOIN storage_units su ON mi.storage_unit_id = su.id
-      WHERE mi.barcode = ?`,
-      [barcode]
-    );
-
-    if (milk.length === 0) {
-      return res.status(404).json({
-        success: false,
-        error: 'Milk not found'
-      });
-    }
-
-    res.json({
-      success: true,
-      data: milk[0]
-    });
-  } catch (error) {
-    console.error('Get milk by barcode error:', error);
     res.status(500).json({
       success: false,
       error: 'Failed to retrieve milk'
@@ -416,7 +487,7 @@ router.post('/:id/transfer', [
       `UPDATE milk_inventory 
        SET storage_unit_id = ?, shelf_position = ?, updated_at = NOW()
        WHERE id = ?`,
-      [storageUnitId, shelfPosition, id]
+      [storageUnitId, shelfPosition || null, id]
     );
 
     await auditService.log({
@@ -437,69 +508,6 @@ router.post('/:id/transfer', [
     res.status(500).json({
       success: false,
       error: 'Failed to transfer milk'
-    });
-  }
-});
-
-/**
- * GET /api/v1/milk/stats
- * Get milk inventory statistics
- */
-router.get('/stats', async (req, res) => {
-  try {
-    // Total by status
-    const [statusStats] = await db.query(
-      `SELECT status, COUNT(*) as count, SUM(volume_ml) as total_volume
-       FROM milk_inventory
-       GROUP BY status`
-    );
-
-    // Total by milk type
-    const [typeStats] = await db.query(
-      `SELECT milk_type, COUNT(*) as count, SUM(volume_ml) as total_volume
-       FROM milk_inventory
-       WHERE status = 'available'
-       GROUP BY milk_type`
-    );
-
-    // Total by storage type
-    const [storageStats] = await db.query(
-      `SELECT su.type as storage_type, COUNT(*) as count, SUM(mi.volume_ml) as total_volume
-       FROM milk_inventory mi
-       LEFT JOIN storage_units su ON mi.storage_unit_id = su.id
-       WHERE mi.status = 'available'
-       GROUP BY su.type`
-    );
-
-    // Today's collections
-    const [todayCollections] = await db.query(
-      `SELECT COUNT(*) as count, SUM(volume_ml) as total_volume
-       FROM milk_inventory
-       WHERE DATE(created_at) = CURDATE()`
-    );
-
-    // Today's administrations
-    const [todayAdministrations] = await db.query(
-      `SELECT COUNT(*) as count, SUM(volume_given_ml) as total_volume
-       FROM feeding_administrations
-       WHERE DATE(administered_at) = CURDATE()`
-    );
-
-    res.json({
-      success: true,
-      data: {
-        byStatus: statusStats,
-        byType: typeStats,
-        byStorage: storageStats,
-        todayCollections: todayCollections[0],
-        todayAdministrations: todayAdministrations[0]
-      }
-    });
-  } catch (error) {
-    console.error('Get milk stats error:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to retrieve milk statistics'
     });
   }
 });

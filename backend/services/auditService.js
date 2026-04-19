@@ -7,6 +7,11 @@ const { v4: uuidv4 } = require('uuid');
 const db = require('../utils/db');
 
 /**
+ * Helper: Check if a value is actually defined
+ */
+const isDefined = (val) => val !== undefined && val !== null && val !== '' && val !== 'undefined' && val !== 'null';
+
+/**
  * Log an audit event
  */
 const log = async ({
@@ -31,16 +36,16 @@ const log = async ({
     
     await db.query(sql, [
       uuidv4(),
-      userId,
-      userName,
+      userId || null,
+      userName || null,
       action,
-      entityType,
-      entityId,
-      patientMrn,
-      details,
-      ipAddress,
-      userAgent,
-      stationId
+      entityType || null,
+      entityId || null,
+      patientMrn || null,
+      details || null,
+      ipAddress || null,
+      userAgent || null,
+      stationId || null
     ]);
   } catch (error) {
     console.error('Audit log error:', error);
@@ -53,7 +58,6 @@ const log = async ({
  */
 const getLogs = async (filters = {}, page = 1, limit = 50) => {
   try {
-    // Note: page and limit should already be validated by the caller
     let sql = `
       SELECT 
         al.id,
@@ -75,37 +79,37 @@ const getLogs = async (filters = {}, page = 1, limit = 50) => {
     
     const params = [];
     
-    if (filters.userId) {
+    if (isDefined(filters.userId)) {
       sql += ' AND al.user_id = ?';
       params.push(filters.userId);
     }
     
-    if (filters.action) {
+    if (isDefined(filters.action)) {
       sql += ' AND al.action = ?';
       params.push(filters.action);
     }
     
-    if (filters.patientMrn) {
+    if (isDefined(filters.patientMrn)) {
       sql += ' AND al.patient_mrn = ?';
       params.push(filters.patientMrn);
     }
     
-    if (filters.entityType) {
+    if (isDefined(filters.entityType)) {
       sql += ' AND al.entity_type = ?';
       params.push(filters.entityType);
     }
     
-    if (filters.startDate) {
+    if (isDefined(filters.startDate)) {
       sql += ' AND al.created_at >= ?';
       params.push(filters.startDate);
     }
     
-    if (filters.endDate) {
+    if (isDefined(filters.endDate)) {
       sql += ' AND al.created_at <= ?';
       params.push(filters.endDate);
     }
     
-    if (filters.search) {
+    if (isDefined(filters.search)) {
       sql += ` AND (
         al.user_name LIKE ? OR 
         al.details LIKE ? OR 
@@ -116,7 +120,7 @@ const getLogs = async (filters = {}, page = 1, limit = 50) => {
     }
     
     // Count total
-    const countSql = sql.replace(/SELECT.*?FROM/s, 'SELECT COUNT(*) as total FROM');
+    const countSql = sql.replace(/SELECT[\s\S]*?FROM/m, 'SELECT COUNT(*) as total FROM');
     const [countResult] = await db.query(countSql, params);
     const total = countResult[0]?.total || 0;
     
@@ -131,10 +135,10 @@ const getLogs = async (filters = {}, page = 1, limit = 50) => {
     return {
       logs,
       pagination: {
-        page: page,
-        limit: limit,
+        page: pageNum,
+        limit: limitNum,
         total,
-        totalPages: Math.ceil(total / limit)
+        totalPages: Math.ceil(total / limitNum)
       }
     };
   } catch (error) {

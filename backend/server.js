@@ -30,6 +30,9 @@ const configRoutes = require('./routes/config');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Disable ETag to prevent 304 responses for API endpoints
+app.set('etag', false);
+
 // Security middleware
 app.use(helmet({
   contentSecurityPolicy: {
@@ -43,9 +46,18 @@ app.use(helmet({
 }));
 
 // CORS configuration
+const allowedOrigins = process.env.CORS_ORIGIN?.split(',').map(o => o.trim()) || ['http://localhost:5173'];
 app.use(cors({
-  origin: process.env.CORS_ORIGIN?.split(',') || ['http://localhost:5173'],
-  credentials: process.env.CORS_CREDENTIALS === 'true',
+  origin: function (origin, callback) {
+    // Allow requests with no origin (mobile apps, curl, etc.)
+    if (!origin) return callback(null, true);
+    // Allow explicitly listed origins
+    if (allowedOrigins.includes(origin)) return callback(null, true);
+    // Allow any sandbox.novita.ai subdomain (for dev/test sandboxes)
+    if (/\.sandbox\.novita\.ai$/.test(origin)) return callback(null, true);
+    callback(new Error('Not allowed by CORS'));
+  },
+  credentials: true,
 }));
 
 // Rate limiting
@@ -80,17 +92,28 @@ app.get('/health', (req, res) => {
 app.get('/api/v1/trakcare/health', async (req, res) => {
   try {
     const trakcareDb = require('./utils/trakcareDb');
-    await trakcareDb.connect();
-    res.json({
-      success: true,
-      message: 'TrakCare connection is healthy',
-      timestamp: new Date().toISOString()
-    });
+    if (trakcareDb.isTrakCareConnected()) {
+      res.json({
+        success: true,
+        message: 'TrakCare connection is healthy',
+        timestamp: new Date().toISOString()
+      });
+    } else {
+      // Try to connect
+      await trakcareDb.connect();
+      res.json({
+        success: true,
+        message: 'TrakCare connection established',
+        timestamp: new Date().toISOString()
+      });
+    }
   } catch (error) {
-    res.status(500).json({
+    // TrakCare not available - expected if IRIS server is unreachable
+    res.status(503).json({
       success: false,
-      error: 'TrakCare connection failed',
-      message: error.message
+      message: 'TrakCare not available - IRIS server unreachable',
+      error: error.message,
+      timestamp: new Date().toISOString()
     });
   }
 });
@@ -145,6 +168,14 @@ app.listen(PORT, () => {
 ║                                                              ║
 ╚══════════════════════════════════════════════════════════════╝
   `);
+
+  // Auto-connect to TrakCare on startup
+  try {
+    const trakcareDb = require('./utils/trakcareDb');
+    trakcareDb.connect()
+      .then(() => console.log('✓ TrakCare IRIS connected on startup'))
+      .catch(err => console.warn('⚠ TrakCare IRIS not reachable on startup:', err.message));
+  } catch (_) { /* ignore */ }
 });
 
 module.exports = app;

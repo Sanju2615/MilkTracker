@@ -12,6 +12,11 @@ const auditService = require('../services/auditService');
 const router = express.Router();
 
 /**
+ * Helper: Check if a value is actually defined
+ */
+const isDefined = (val) => val !== undefined && val !== null && val !== '' && val !== 'undefined' && val !== 'null';
+
+/**
  * POST /api/v1/feeding/administer
  * Record a feeding administration
  */
@@ -50,10 +55,10 @@ router.post('/administer', [
          administered_at, administered_by_user_id, tolerance, residual_ml,
          vomit, stool, notes)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [adminId, patientMrn, patientName, milkInventoryId, barcode, orderId,
-       volumeOrdered, volumeGiven, feedingType, route,
-       administeredAt, req.user.id, tolerance, residual,
-       vomit || false, stool || false, notes]
+      [adminId, patientMrn, patientName, milkInventoryId || null, barcode || null, orderId || null,
+       volumeOrdered || null, volumeGiven, feedingType, route,
+       administeredAt, req.user.id, tolerance || 'good', residual || null,
+       vomit || false, stool || false, notes || null]
     );
 
     // Update milk inventory status if barcode provided
@@ -160,7 +165,7 @@ router.get('/', async (req, res) => {
 
     const params = [];
 
-    if (patientMrn) {
+    if (isDefined(patientMrn)) {
       sql += ' AND fa.patient_mrn = ?';
       params.push(patientMrn);
     }
