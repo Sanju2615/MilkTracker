@@ -2,15 +2,32 @@ import { useState, useCallback } from 'react';
 import { trakcareApi, feedingApi } from '@/services/api';
 import type { EMRPatient, FeedingOrder, FeedingAdministration, ClosedLoopConfirmation } from '@/types/emr';
 
+function normalizeGender(g: any): 'male' | 'female' | 'other' | 'unknown' {
+  if (!g) return 'unknown';
+  const lower = String(g).toLowerCase();
+  if (lower === 'male' || lower === 'm') return 'male';
+  if (lower === 'female' || lower === 'f') return 'female';
+  if (lower === 'other' || lower === 'indeterminate') return 'other';
+  return 'unknown';
+}
+
 function mapTrakCareBabyToPatient(baby: any): EMRPatient {
   return {
-    id: baby.mrn, mrn: baby.mrn, firstName: baby.firstName, lastName: baby.lastName,
-    dateOfBirth: new Date(baby.dateOfBirth), gender: baby.gender,
-    roomNumber: baby.roomNumber, bedNumber: baby.bedNumber,
+    id: baby.patientId || baby.mrn || baby.id,
+    mrn: baby.mrn,
+    firstName: baby.firstName || '',
+    lastName: baby.lastName || '',
+    dateOfBirth: new Date(baby.dateOfBirth),
+    gender: normalizeGender(baby.gender),
+    roomNumber: baby.room || baby.roomNumber,
+    bedNumber: baby.bed || baby.bedNumber,
     admissionDate: baby.admissionDate ? new Date(baby.admissionDate) : undefined,
-    attendingPhysician: baby.attendingPhysician, motherName: baby.motherName,
-    gestationalAgeAtBirth: baby.gestationalAgeAtBirth, birthWeight: baby.birthWeight,
-    currentWeight: baby.currentWeight, isActive: baby.isActive,
+    attendingPhysician: baby.attendingPhysician,
+    motherName: baby.motherName || baby.motherMrn,
+    gestationalAgeAtBirth: baby.gestationalAgeAtBirth,
+    birthWeight: baby.birthWeight,
+    currentWeight: baby.currentWeight,
+    isActive: baby.isActive === 1 || baby.isActive === '1' || baby.isActive === true,
   };
 }
 
@@ -63,14 +80,17 @@ export function useEMR() {
     if (!isAuthenticated()) { setError('Please login first'); return; }
     setIsLoading(true); setError(null);
     try {
-      const response = await trakcareApi.getBabies({ isActive: true });
-      if (response.success) {
+      const response = await trakcareApi.getBabies();
+      if (response.success && Array.isArray(response.data)) {
         setPatients(response.data.map(mapTrakCareBabyToPatient));
+        setEmrConnected(true);
       } else {
         setError(response.message || 'Failed to fetch patients');
+        setEmrConnected(false);
       }
     } catch (err: any) {
       setError(err.message || 'Failed to load patients');
+      setEmrConnected(false);
     } finally { setIsLoading(false); }
   }, []);
 

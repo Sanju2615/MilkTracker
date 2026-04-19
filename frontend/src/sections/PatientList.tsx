@@ -24,13 +24,14 @@ interface PatientListProps {
 }
 
 export function PatientList({ onSelectPatient, selectedPatientId }: PatientListProps) {
-  const { patients, isLoading, emrConnected, loadPatients } = useEMR();
+  const { patients, isLoading, error, emrConnected, loadPatients, checkConnectivity } = useEMR();
   const [searchTerm, setSearchTerm] = useState('');
   const [filter, setFilter] = useState<'all' | 'nicu' | 'alert'>('all');
 
   useEffect(() => {
     loadPatients();
-  }, [loadPatients]);
+    checkConnectivity();
+  }, [loadPatients, checkConnectivity]);
 
   const filteredPatients = patients.filter(patient => {
     const matchesSearch = 
@@ -133,6 +134,16 @@ export function PatientList({ onSelectPatient, selectedPatientId }: PatientListP
             <div className="text-center py-8">
               <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
               <p className="text-slate-500">Loading patients from EMR...</p>
+            </div>
+          ) : error ? (
+            <div className="text-center py-8 text-red-500">
+              <AlertTriangle className="w-12 h-12 mx-auto mb-3 text-red-300" />
+              <p className="font-medium">Error loading patients</p>
+              <p className="text-sm mt-1">{error}</p>
+              <Button variant="outline" size="sm" className="mt-3" onClick={loadPatients}>
+                <RefreshCw className="w-4 h-4 mr-2" />
+                Retry
+              </Button>
             </div>
           ) : filteredPatients.length === 0 ? (
             <div className="text-center py-8 text-slate-500">

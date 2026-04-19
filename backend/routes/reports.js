@@ -9,20 +9,25 @@ const db = require('../utils/db');
 const router = express.Router();
 
 /**
+ * Helper: Check if a value is actually defined
+ */
+const isDefined = (val) => val !== undefined && val !== null && val !== '' && val !== 'undefined' && val !== 'null';
+
+/**
  * GET /api/v1/reports/daily-summary
  * Daily summary report
  */
 router.get('/daily-summary', async (req, res) => {
   try {
     const { date } = req.query;
-    const reportDate = date || new Date().toISOString().split('T')[0];
+    const reportDate = isDefined(date) ? date : new Date().toISOString().split('T')[0];
 
     // Collections
     const [collections] = await db.query(
       `SELECT 
         milk_type,
         COUNT(*) as count,
-        SUM(volume_ml) as total_volume
+        COALESCE(SUM(volume_ml), 0) as total_volume
       FROM milk_inventory
       WHERE DATE(created_at) = ?
       GROUP BY milk_type`,
@@ -34,7 +39,7 @@ router.get('/daily-summary', async (req, res) => {
       `SELECT 
         feeding_type,
         COUNT(*) as count,
-        SUM(volume_given_ml) as total_volume
+        COALESCE(SUM(volume_given_ml), 0) as total_volume
       FROM feeding_administrations
       WHERE DATE(administered_at) = ?
       GROUP BY feeding_type`,
@@ -45,7 +50,7 @@ router.get('/daily-summary', async (req, res) => {
     const [discards] = await db.query(
       `SELECT 
         COUNT(*) as count,
-        SUM(volume_ml) as total_volume
+        COALESCE(SUM(volume_ml), 0) as total_volume
       FROM milk_inventory
       WHERE status = 'discarded' AND DATE(updated_at) = ?`,
       [reportDate]
@@ -83,7 +88,7 @@ router.get('/patient-usage', async (req, res) => {
         fa.patient_name,
         DATE(fa.administered_at) as date,
         COUNT(*) as feeding_count,
-        SUM(fa.volume_given_ml) as total_volume,
+        COALESCE(SUM(fa.volume_given_ml), 0) as total_volume,
         GROUP_CONCAT(DISTINCT fa.feeding_type) as feeding_types
       FROM feeding_administrations fa
       WHERE 1=1
@@ -91,22 +96,22 @@ router.get('/patient-usage', async (req, res) => {
 
     const params = [];
 
-    if (patientMrn) {
+    if (isDefined(patientMrn)) {
       sql += ' AND fa.patient_mrn = ?';
       params.push(patientMrn);
     }
 
-    if (startDate) {
+    if (isDefined(startDate)) {
       sql += ' AND DATE(fa.administered_at) >= ?';
       params.push(startDate);
     }
 
-    if (endDate) {
+    if (isDefined(endDate)) {
       sql += ' AND DATE(fa.administered_at) <= ?';
       params.push(endDate);
     }
 
-    sql += ' GROUP BY fa.patient_mrn, DATE(fa.administered_at) ORDER BY date DESC';
+    sql += ' GROUP BY fa.patient_mrn, fa.patient_name, DATE(fa.administered_at) ORDER BY date DESC';
 
     const [usage] = await db.query(sql, params);
 
@@ -135,7 +140,7 @@ router.get('/inventory-status', async (req, res) => {
         mi.milk_type,
         su.type as storage_type,
         COUNT(*) as count,
-        SUM(mi.volume_ml) as total_volume
+        COALESCE(SUM(mi.volume_ml), 0) as total_volume
       FROM milk_inventory mi
       LEFT JOIN storage_units su ON mi.storage_unit_id = su.id
       GROUP BY mi.status, mi.milk_type, su.type`

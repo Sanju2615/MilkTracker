@@ -5,6 +5,28 @@ function getAuthToken(): string | null {
   return localStorage.getItem('auth_token');
 }
 
+/**
+ * Filter out undefined/null/empty values from params to prevent
+ * sending "undefined" as a string in query parameters.
+ */
+function cleanParams(params?: Record<string, any>): Record<string, string> {
+  const cleaned: Record<string, string> = {};
+  if (params) {
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== '' && String(value) !== 'undefined' && String(value) !== 'null') {
+        cleaned[key] = String(value);
+      }
+    });
+  }
+  return cleaned;
+}
+
+function buildQueryString(params?: Record<string, any>): string {
+  const cleaned = cleanParams(params);
+  const query = new URLSearchParams(cleaned).toString();
+  return query ? `?${query}` : '';
+}
+
 async function fetchWithAuth<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const url = `${API_BASE_URL}${endpoint}`;
   const token = getAuthToken();
@@ -18,7 +40,7 @@ async function fetchWithAuth<T>(endpoint: string, options: RequestInit = {}): Pr
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const response = await fetch(url, { ...options, headers });
+  const response = await fetch(url, { ...options, headers, cache: 'no-cache' });
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}));
     throw new Error(errorData.error || errorData.message || `HTTP ${response.status}`);
@@ -47,16 +69,14 @@ export const authApi = {
 // TrakCare API
 export const trakcareApi = {
   getBabies: (params?: any) => {
-    const query = new URLSearchParams(params).toString();
-    return fetchWithAuth<any>(`/trakcare/babies${query ? '?' + query : ''}`);
+    return fetchWithAuth<any>(`/trakcare/babies${buildQueryString(params)}`);
   },
   getBabyByMrn: (mrn: string) => fetchWithAuth<any>(`/trakcare/babies/${mrn}`),
   getOrders: (params?: any) => {
-    const query = new URLSearchParams(params).toString();
-    return fetchWithAuth<any>(`/trakcare/orders${query ? '?' + query : ''}`);
+    return fetchWithAuth<any>(`/trakcare/orders${buildQueryString(params)}`);
   },
   getPatientOrders: (mrn: string, status?: string) => {
-    const query = status ? `?status=${status}` : '';
+    const query = status ? `?status=${encodeURIComponent(status)}` : '';
     return fetchWithAuth<any>(`/trakcare/patients/${mrn}/orders${query}`);
   },
   checkHealth: () => fetchWithAuth<any>('/trakcare/health'),
@@ -65,8 +85,7 @@ export const trakcareApi = {
 // Milk API
 export const milkApi = {
   getInventory: (params?: any) => {
-    const query = new URLSearchParams(params).toString();
-    return fetchWithAuth<any>(`/milk${query ? '?' + query : ''}`);
+    return fetchWithAuth<any>(`/milk${buildQueryString(params)}`);
   },
   collect: (data: any) => fetchWithAuth<any>('/milk/collect', { method: 'POST', body: JSON.stringify(data) }),
   getById: (id: string) => fetchWithAuth<any>(`/milk/${id}`),
@@ -92,17 +111,7 @@ export const inventoryApi = {
 // Users API
 export const usersApi = {
   getUsers: (params?: any) => {
-    // Filter out undefined/null values to prevent "undefined" strings in query
-    const filteredParams: Record<string, string> = {};
-    if (params) {
-      Object.entries(params).forEach(([key, value]) => {
-        if (value !== undefined && value !== null && value !== '') {
-          filteredParams[key] = String(value);
-        }
-      });
-    }
-    const query = new URLSearchParams(filteredParams).toString();
-    return fetchWithAuth<any>(`/users${query ? '?' + query : ''}`);
+    return fetchWithAuth<any>(`/users${buildQueryString(params)}`);
   },
   getUser: (id: string) => fetchWithAuth<any>(`/users/${id}`),
   createUser: (data: any) => fetchWithAuth<any>('/users', { method: 'POST', body: JSON.stringify(data) }),
@@ -127,27 +136,74 @@ export const discardReasonsApi = {
   create: (data: any) => fetchWithAuth<any>('/discard-reasons', { method: 'POST', body: JSON.stringify(data) }),
   update: (id: string, data: any) =>
     fetchWithAuth<any>(`/discard-reasons/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+  toggle: (id: string) =>
+    fetchWithAuth<any>(`/discard-reasons/${id}/toggle`, { method: 'PUT' }),
   delete: (id: string) => fetchWithAuth<any>(`/discard-reasons/${id}`, { method: 'DELETE' }),
 };
 
 // Audit API
 export const auditApi = {
   getLogs: (params?: any) => {
-    const query = new URLSearchParams(params).toString();
-    return fetchWithAuth<any>(`/audit${query ? '?' + query : ''}`);
+    return fetchWithAuth<any>(`/audit/logs${buildQueryString(params)}`);
   },
   log: (data: any) => fetchWithAuth<any>('/audit/log', { method: 'POST', body: JSON.stringify(data) }),
+  getStats: (params?: any) => {
+    return fetchWithAuth<any>(`/audit/stats${buildQueryString(params)}`);
+  },
 };
 
 // Feeding API
 export const feedingApi = {
   getAdministrations: (params?: any) => {
-    const query = new URLSearchParams(params).toString();
-    return fetchWithAuth<any>(`/feeding${query ? '?' + query : ''}`);
+    return fetchWithAuth<any>(`/feeding${buildQueryString(params)}`);
   },
   administer: (data: any) =>
     fetchWithAuth<any>('/feeding/administer', { method: 'POST', body: JSON.stringify(data) }),
   verify: (id: string) => fetchWithAuth<any>(`/feeding/${id}/verify`, { method: 'POST' }),
+  getPatientFeedings: (mrn: string) => fetchWithAuth<any>(`/feeding/patient/${mrn}`),
 };
 
-export default { auth: authApi, trakcare: trakcareApi, milk: milkApi, inventory: inventoryApi, users: usersApi, discardReasons: discardReasonsApi, audit: auditApi, feeding: feedingApi };
+// Reports API
+export const reportsApi = {
+  getDailySummary: (params?: any) => {
+    return fetchWithAuth<any>(`/reports/daily-summary${buildQueryString(params)}`);
+  },
+  getPatientUsage: (params?: any) => {
+    return fetchWithAuth<any>(`/reports/patient-usage${buildQueryString(params)}`);
+  },
+  getInventoryStatus: () => fetchWithAuth<any>('/reports/inventory-status'),
+  getExpiry: () => fetchWithAuth<any>('/reports/expiry'),
+};
+
+// Config API
+export const configApi = {
+  getAll: () => fetchWithAuth<any>('/config'),
+  get: (key: string) => fetchWithAuth<any>(`/config/${key}`),
+  update: (key: string, value: string) =>
+    fetchWithAuth<any>(`/config/${key}`, { method: 'PUT', body: JSON.stringify({ value }) }),
+};
+
+// Stations API
+export const stationsApi = {
+  getAll: (params?: any) => {
+    return fetchWithAuth<any>(`/stations${buildQueryString(params)}`);
+  },
+  getById: (id: string) => fetchWithAuth<any>(`/stations/${id}`),
+  create: (data: any) => fetchWithAuth<any>('/stations', { method: 'POST', body: JSON.stringify(data) }),
+  update: (id: string, data: any) =>
+    fetchWithAuth<any>(`/stations/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+};
+
+export default {
+  auth: authApi,
+  trakcare: trakcareApi,
+  milk: milkApi,
+  inventory: inventoryApi,
+  users: usersApi,
+  discardReasons: discardReasonsApi,
+  audit: auditApi,
+  feeding: feedingApi,
+  reports: reportsApi,
+  config: configApi,
+  stations: stationsApi,
+};

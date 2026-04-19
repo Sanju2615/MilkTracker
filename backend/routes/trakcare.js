@@ -7,6 +7,14 @@ const auditService = require('../services/auditService');
 
 const router = express.Router();
 
+// Prevent browser caching of TrakCare data – always return fresh results
+router.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.set('Pragma', 'no-cache');
+  res.set('Expires', '0');
+  next();
+});
+
 /**
  * GET /api/v1/trakcare/babies
  * Get all babies from TrakCare SQL Server
@@ -37,6 +45,11 @@ router.get('/babies', [
 
     // Get babies from TrakCare SQL Server
     const babies = await trakcareDb.getBabies(filters);
+
+    console.log(`TrakCare: Retrieved ${babies.length} babies from IRIS`);
+    if (babies.length > 0) {
+      console.log('TrakCare: Sample baby keys:', Object.keys(babies[0]).join(', '));
+    }
 
     // Log access
     await auditService.log({

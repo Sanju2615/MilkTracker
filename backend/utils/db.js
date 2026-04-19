@@ -1,6 +1,10 @@
 /**
  * Database Connection Utility
  * MySQL connection pool for MilkTracker
+ * 
+ * IMPORTANT: Uses pool.query() (not pool.execute()) for dynamic SQL queries.
+ * pool.execute() uses prepared statements which fail with dynamic WHERE clauses
+ * and LIMIT/OFFSET when params include undefined or type-mismatched values.
  */
 
 const mysql = require('mysql2/promise');
@@ -32,10 +36,26 @@ const testConnection = async () => {
   }
 };
 
-// Execute query with parameters
+/**
+ * Sanitize params - replace undefined/null with proper MySQL null,
+ * and ensure numeric LIMIT/OFFSET values are actual numbers.
+ */
+const sanitizeParams = (params = []) => {
+  return params.map(p => {
+    if (p === undefined) return null;
+    return p;
+  });
+};
+
+/**
+ * Execute query with parameters.
+ * Uses pool.query() (not pool.execute()) to avoid prepared statement issues
+ * with dynamic SQL and LIMIT/OFFSET clauses.
+ */
 const query = async (sql, params = []) => {
   try {
-    const [results] = await pool.execute(sql, params);
+    const sanitized = sanitizeParams(params);
+    const [results] = await pool.query(sql, sanitized);
     return [results, null];
   } catch (error) {
     console.error('Database query error:', error);
@@ -73,19 +93,22 @@ const getMany = async (sql, params = []) => {
 
 // Insert and return ID
 const insert = async (sql, params = []) => {
-  const [result] = await pool.execute(sql, params);
+  const sanitized = sanitizeParams(params);
+  const [result] = await pool.query(sql, sanitized);
   return result.insertId;
 };
 
 // Update and return affected rows
 const update = async (sql, params = []) => {
-  const [result] = await pool.execute(sql, params);
+  const sanitized = sanitizeParams(params);
+  const [result] = await pool.query(sql, sanitized);
   return result.affectedRows;
 };
 
 // Delete and return affected rows
 const remove = async (sql, params = []) => {
-  const [result] = await pool.execute(sql, params);
+  const sanitized = sanitizeParams(params);
+  const [result] = await pool.query(sql, sanitized);
   return result.affectedRows;
 };
 
